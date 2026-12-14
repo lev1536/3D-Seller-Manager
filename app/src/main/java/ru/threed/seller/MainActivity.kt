@@ -257,6 +257,34 @@ class ProductDb(context: Context) : SQLiteOpenHelper(context, "seller_manager.db
     }
     fun ozonCatalogCount(): Int = readableDatabase.rawQuery("SELECT COUNT(*) FROM ozon_catalog", null).use { if (it.moveToFirst()) it.getInt(0) else 0 }
 
+    /** Adds an imported Ozon card to the production catalog using its seller offerId as SKU. */
+    fun addOzonProductToProduction(item: OzonCatalogProduct): Boolean {
+        val sku = item.offerId.trim()
+        if (sku.isBlank()) return false
+        val exists = readableDatabase.rawQuery(
+            "SELECT id FROM products WHERE sku=? LIMIT 1", arrayOf(sku)
+        ).use { it.moveToFirst() }
+        if (exists) return false
+        val parsedPrice = item.price
+            .replace(',', '.')
+            .filter { it.isDigit() || it == '.' }
+            .toDoubleOrNull() ?: 0.0
+        saveProduct(Product(
+            name = item.name.ifBlank { "Товар Ozon ${item.productId}" },
+            sku = sku,
+            grams = 0.0,
+            spoolPrice = 0.0,
+            electricity = 0.0,
+            printHours = 0.0,
+            printerHour = 0.0,
+            packaging = 0.0,
+            labor = 0.0,
+            extra = 0.0,
+            salePrice = parsedPrice
+        ))
+        return true
+    }
+
     fun assignPrinter(productId: Long, printerId: Long) {
         val c=readableDatabase.rawQuery("SELECT id FROM print_assignments WHERE productId=? AND printerId=?",arrayOf(productId.toString(),printerId.toString()))
         val exists=c.use { it.moveToFirst() }
@@ -508,7 +536,7 @@ class MainActivity : ComponentActivity() {
             }
             "Финансы" -> FinanceScreen(products,sales,expenses, onAddSale={p,q,g,f,l,a,b -> db.saveSale(p.name,p.sku,q,g,f,l,a,b,today());refresh()}, onAddExpense={t,c,a,n -> db.saveExpense(t,c,a,today(),n);refresh()}, onDeleteSale={db.deleteSale(it);refresh()}, onDeleteExpense={db.deleteExpense(it);refresh()})
             "Аналитика" -> ProfitabilityScreen(products,sales,jobs)
-            "Ozon API" -> OzonConnectionScreen(context, db)
+            "Ozon API" -> OzonConnectionScreen(context, db, onProductionCatalogChanged = { refresh() })
         }
     }
     if(showEditor) {
@@ -520,13 +548,15 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@Composable private fun OzonConnectionScreen(context: Context, db: ProductDb) {
+@Composable private fun OzonConnectionScreen(context: Context, db: ProductDb, onProductionCatalogChanged: () -> Unit) {
     val saved = remember { OzonSecureStorage.load(context) }
     var clientId by remember { mutableStateOf(saved.first) }
     var apiKey by remember { mutableStateOf(saved.second) }
     var status by remember { mutableStateOf(if (saved.first.isNotBlank() && saved.second.isNotBlank()) "Ключ сохранён на этом устройстве. Можно проверить соединение или загрузить каталог." else "Введи Client-Id и API-ключ из кабинета Ozon.") }
     var busy by remember { mutableStateOf(false) }
     var catalog by remember { mutableStateOf(db.allOzonCatalog()) }
+    var productionSkus by remember { mutableStateOf(db.allProducts().map { it.sku }.toSet()) }
+    var addMessage by remember { mutableStateOf("") }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement=Arrangement.spacedBy(12.dp)) {
         Card(colors=CardDefaults.cardColors(containerColor=Panel)) {
@@ -593,10 +623,24 @@ class MainActivity : ComponentActivity() {
                         Text("Артикул: ${item.offerId} • Ozon ID: ${item.productId}", color=Muted, fontSize=11.sp)
                         Text("SKU: ${item.sku} • Цена: ${item.price.ifBlank { "не получена" }} • ${if (item.archived) "Архив" else "Активная карточка"}", color=Muted, fontSize=11.sp)
                         Text("Остатки FBS: ${if (item.hasFbsStocks) "есть" else "нет"} • FBO: ${if (item.hasFboStocks) "есть" else "нет"}", color=Accent, fontSize=11.sp)
+                        val alreadyAdded = item.offerId in productionSkus
+                        Button(
+                            onClick = {
+                                val added = db.addOzonProductToProduction(item)
+                                productionSkus = db.allProducts().map { it.sku }.toSet()
+                                addMessage = if (added) "Товар «${item.name}» добавлен в производственный каталог. Заполни расход пластика и время печати в разделе «Товары»."
+                                    else "Товар с артикулом ${item.offerId} уже есть в производственном каталоге или у него пустой артикул."
+                                if (added) onProductionCatalogChanged()
+                            },
+                            enabled = !alreadyAdded,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.buttonColors(containerColor=Accent, contentColor=Bg, disabledContainerColor=Panel, disabledContentColor=Muted)
+                        ) { Text(if (alreadyAdded) "Уже в производстве" else "Добавить в производство") }
                     }
                 }
             }
             if (catalog.size > 100) Text("Показаны первые 100 из ${catalog.size} товаров. Полный список сохранён локально.", color=Muted, fontSize=11.sp)
+            if (addMessage.isNotBlank()) Text(addMessage, color=Accent, fontSize=12.sp)
         }
         Text("Импорт читает карточки и основные сведения. Он не меняет товары в кабинете Ozon. Для полной синхронизации остатков, FBS-отправлений и финансов будут отдельные этапы.",color=Muted,fontSize=11.sp)
     }
