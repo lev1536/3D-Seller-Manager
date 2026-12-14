@@ -736,8 +736,7 @@ private fun today():String = java.text.SimpleDateFormat("dd.MM.yyyy",java.util.L
         dismissButton={TextButton(onClick=done){Text("Отмена",color=Muted)}}
     )
 }
-private var activeDb: ProductDb? = null
-@Composable private fun FilamentEditor(initial:Filament?,done:()->Unit) {
+@Composable private fun FilamentEditor(initial:Filament?, db:ProductDb, done:()->Unit) {
     var material by remember { mutableStateOf(initial?.material?:"PETG") };var brand by remember { mutableStateOf(initial?.brand?:"") };var color by remember { mutableStateOf(initial?.color?:"") }
     var weight by remember { mutableStateOf((initial?.spoolWeight?:1000.0).toString()) };var price by remember { mutableStateOf((initial?.price?:1800.0).toString()) };var remaining by remember { mutableStateOf((initial?.remaining?:1000.0).toString()) }
     fun n(s:String)=s.replace(',','.').toDoubleOrNull()?:0.0
