@@ -42,6 +42,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import org.json.JSONArray
 
 private val Bg = Color(0xFF101719)
 private val Panel = Color(0xFF1B282B)
@@ -68,13 +69,17 @@ data class ProductionJob(
     val quantity: Int, val grams: Double, val hours: Double, val materialCost: Double,
     val machineCost: Double, val totalCost: Double, val createdAt: String, val sku: String
 )
+data class OzonCatalogProduct(
+    val productId: Long, val offerId: String, val name: String, val sku: Long,
+    val price: String, val archived: Boolean, val hasFbsStocks: Boolean, val hasFboStocks: Boolean, val syncedAt: String
+)
 data class ProductProfit(
     val product: Product, val produced: Int, val sold: Int, val stock: Int,
     val revenue: Double, val ozonCosts: Double, val tax: Double, val averageUnitCost: Double,
     val costOfSales: Double, val netProfit: Double, val usesEstimate: Boolean
 )
 
-class ProductDb(context: Context) : SQLiteOpenHelper(context, "seller_manager.db", null, 5) {
+class ProductDb(context: Context) : SQLiteOpenHelper(context, "seller_manager.db", null, 6) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE products (
             id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, sku TEXT NOT NULL,
@@ -84,6 +89,7 @@ class ProductDb(context: Context) : SQLiteOpenHelper(context, "seller_manager.db
         createInventoryTables(db)
         createProductionTable(db)
         createFinanceTables(db)
+        createOzonCatalogTable(db)
     }
     private fun createProductionTable(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE IF NOT EXISTS production_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, productName TEXT NOT NULL, printerName TEXT NOT NULL, filamentName TEXT NOT NULL, quantity INTEGER NOT NULL, grams REAL NOT NULL, hours REAL NOT NULL, materialCost REAL NOT NULL, machineCost REAL NOT NULL, totalCost REAL NOT NULL, createdAt TEXT NOT NULL, sku TEXT NOT NULL DEFAULT '')""")
@@ -103,6 +109,12 @@ class ProductDb(context: Context) : SQLiteOpenHelper(context, "seller_manager.db
         db.execSQL("""CREATE TABLE IF NOT EXISTS expenses (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, category TEXT NOT NULL, amount REAL NOT NULL, date TEXT NOT NULL, note TEXT NOT NULL)""")
         db.execSQL("""CREATE TABLE IF NOT EXISTS sales (id INTEGER PRIMARY KEY AUTOINCREMENT, productName TEXT NOT NULL, sku TEXT NOT NULL, quantity INTEGER NOT NULL, gross REAL NOT NULL, ozonFee REAL NOT NULL, logistics REAL NOT NULL, ads REAL NOT NULL, buyerType TEXT NOT NULL, date TEXT NOT NULL)""")
     }
+    private fun createOzonCatalogTable(db: SQLiteDatabase) {
+        db.execSQL("""CREATE TABLE IF NOT EXISTS ozon_catalog (
+            productId INTEGER PRIMARY KEY, offerId TEXT NOT NULL, name TEXT NOT NULL,
+            sku INTEGER NOT NULL, price TEXT NOT NULL, archived INTEGER NOT NULL,
+            hasFbsStocks INTEGER NOT NULL, hasFboStocks INTEGER NOT NULL, syncedAt TEXT NOT NULL)""")
+    }
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) createInventoryTables(db)
         if (oldVersion < 3) createProductionTable(db)
@@ -113,6 +125,7 @@ class ProductDb(context: Context) : SQLiteOpenHelper(context, "seller_manager.db
             }
             db.execSQL("UPDATE production_jobs SET sku=COALESCE((SELECT sku FROM products WHERE products.name=production_jobs.productName LIMIT 1), '') WHERE sku=''")
         }
+        if (oldVersion < 6) createOzonCatalogTable(db)
     }
     private fun hasColumn(db: SQLiteDatabase, table: String, column: String): Boolean {
         db.rawQuery("PRAGMA table_info($table)", null).use { c ->
@@ -219,6 +232,31 @@ class ProductDb(context: Context) : SQLiteOpenHelper(context, "seller_manager.db
         writableDatabase.insert("sales",null,ContentValues().apply { put("productName",productName);put("sku",sku);put("quantity",quantity);put("gross",gross);put("ozonFee",ozonFee);put("logistics",logistics);put("ads",ads);put("buyerType",buyerType);put("date",date) })
     }
     fun deleteSale(id:Long) { writableDatabase.delete("sales","id=?",arrayOf(id.toString())) }
+    fun upsertOzonCatalog(items: List<OzonCatalogProduct>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            items.forEach { item ->
+                val values = ContentValues().apply {
+                    put("productId", item.productId); put("offerId", item.offerId); put("name", item.name)
+                    put("sku", item.sku); put("price", item.price); put("archived", if (item.archived) 1 else 0)
+                    put("hasFbsStocks", if (item.hasFbsStocks) 1 else 0); put("hasFboStocks", if (item.hasFboStocks) 1 else 0)
+                    put("syncedAt", item.syncedAt)
+                }
+                db.insertWithOnConflict("ozon_catalog", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+    }
+    fun allOzonCatalog(): List<OzonCatalogProduct> {
+        val out = mutableListOf<OzonCatalogProduct>()
+        readableDatabase.rawQuery("SELECT * FROM ozon_catalog ORDER BY name COLLATE NOCASE", null).use { c ->
+            while (c.moveToNext()) out += OzonCatalogProduct(c.getLong(0), c.getString(1), c.getString(2), c.getLong(3), c.getString(4), c.getInt(5) == 1, c.getInt(6) == 1, c.getInt(7) == 1, c.getString(8))
+        }
+        return out
+    }
+    fun ozonCatalogCount(): Int = readableDatabase.rawQuery("SELECT COUNT(*) FROM ozon_catalog", null).use { if (it.moveToFirst()) it.getInt(0) else 0 }
+
     fun assignPrinter(productId: Long, printerId: Long) {
         val c=readableDatabase.rawQuery("SELECT id FROM print_assignments WHERE productId=? AND printerId=?",arrayOf(productId.toString(),printerId.toString()))
         val exists=c.use { it.moveToFirst() }
@@ -284,31 +322,95 @@ private object OzonSecureStorage {
 }
 
 private object OzonApi {
-    fun testConnection(clientId: String, apiKey: String): String {
-        val connection = (URL("https://api-seller.ozon.ru/v3/product/list").openConnection() as HttpURLConnection)
+    private fun post(clientId: String, apiKey: String, path: String, body: JSONObject): JSONObject {
+        val connection = (URL("https://api-seller.ozon.ru$path").openConnection() as HttpURLConnection)
         try {
             connection.requestMethod = "POST"
-            connection.connectTimeout = 20000
-            connection.readTimeout = 20000
+            connection.connectTimeout = 30000
+            connection.readTimeout = 60000
             connection.doOutput = true
             connection.setRequestProperty("Client-Id", clientId)
             connection.setRequestProperty("Api-Key", apiKey)
             connection.setRequestProperty("Content-Type", "application/json")
-            val body = """{"filter":{"visibility":"ALL"},"last_id":"","limit":1}"""
-            connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val code = connection.responseCode
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
             val response = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
-            if (code in 200..299) {
-                val count = try { JSONObject(response).optJSONObject("result")?.optJSONArray("items")?.length() } catch (_: Exception) { null }
-                return if (count != null) "Подключение успешно. API вернуло товаров в тестовой выборке: $count." else "Подключение успешно. Ozon принял запрос и вернул ответ."
+            if (code !in 200..299) {
+                val detail = try { JSONObject(response).optString("message", response) } catch (_: Exception) { response }
+                throw IllegalStateException("Ozon API HTTP $code: ${detail.take(350)}")
             }
-            return when (code) {
-                401, 403 -> "Ozon отклонил авторизацию или права ключа (HTTP $code). Проверь Client-Id, API-ключ и роль Admin read only."
-                429 -> "Ozon временно ограничил частоту запросов (HTTP 429). Попробуй позже."
-                else -> "Ошибка Ozon API: HTTP $code. Проверь доступность метода и настройки ключа."
-            }
+            return JSONObject(response)
         } finally { connection.disconnect() }
+    }
+
+    fun testConnection(clientId: String, apiKey: String): String {
+        val body = JSONObject().put("filter", JSONObject().put("visibility", "ALL")).put("last_id", "").put("limit", 1)
+        val response = post(clientId, apiKey, "/v3/product/list", body)
+        val result = response.optJSONObject("result")
+        val count = result?.optJSONArray("items")?.length()
+        return if (count != null) "Подключение успешно. API вернуло товаров в тестовой выборке: $count." else "Подключение успешно. Ozon принял запрос и вернул ответ."
+    }
+
+    fun fetchCatalog(clientId: String, apiKey: String, progress: (String) -> Unit): List<OzonCatalogProduct> {
+        val ids = mutableListOf<Long>()
+        val basic = linkedMapOf<Long, OzonCatalogProduct>()
+        for (visibility in listOf("ALL", "ARCHIVED")) {
+            var lastId = ""
+            var page = 0
+            do {
+                page++
+                progress("Получаю каталог ($visibility): страница $page…")
+                val body = JSONObject().put("filter", JSONObject().put("visibility", visibility))
+                    .put("last_id", lastId).put("limit", 1000)
+                val response = post(clientId, apiKey, "/v3/product/list", body)
+                val result = response.optJSONObject("result") ?: throw IllegalStateException("В ответе Ozon нет блока result")
+                val items = result.optJSONArray("items") ?: JSONArray()
+                for (i in 0 until items.length()) {
+                    val item = items.optJSONObject(i) ?: continue
+                    val id = item.optLong("product_id", 0L)
+                    if (id <= 0L) continue
+                    ids += id
+                    basic[id] = OzonCatalogProduct(
+                        productId = id,
+                        offerId = item.optString("offer_id", ""),
+                        name = item.optString("offer_id", "Товар Ozon $id"),
+                        sku = item.optLong("sku", 0L), price = "", archived = item.optBoolean("archived", visibility == "ARCHIVED"),
+                        hasFbsStocks = item.optBoolean("has_fbs_stocks", false),
+                        hasFboStocks = item.optBoolean("has_fbo_stocks", false), syncedAt = ""
+                    )
+                }
+                val next = result.optString("last_id", "")
+                if (items.length() == 0 || next.isBlank() || next == lastId || page >= 1000) break
+                lastId = next
+            } while (true)
+        }
+
+        val details = linkedMapOf<Long, OzonCatalogProduct>()
+        val batches = ids.distinct().chunked(1000)
+        batches.forEachIndexed { index, batch ->
+            progress("Загружаю названия и цены: ${index + 1} из ${batches.size}…")
+            val array = JSONArray()
+            batch.forEach { array.put(it) }
+            val detailResponse = post(clientId, apiKey, "/v3/product/info/list", JSONObject().put("product_id", array))
+            val detailItems = detailResponse.optJSONArray("items")
+                ?: detailResponse.optJSONObject("result")?.optJSONArray("items") ?: JSONArray()
+            for (i in 0 until detailItems.length()) {
+                val item = detailItems.optJSONObject(i) ?: continue
+                val id = item.optLong("id", item.optLong("product_id", 0L))
+                val old = basic[id] ?: continue
+                val price = item.optString("price", item.optString("marketing_price", ""))
+                details[id] = old.copy(
+                    offerId = item.optString("offer_id", old.offerId),
+                    name = item.optString("name", old.name),
+                    sku = item.optLong("sku", old.sku),
+                    price = price,
+                    archived = item.optBoolean("is_archived", old.archived)
+                )
+            }
+        }
+        val syncedAt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(java.util.Date())
+        return basic.values.map { (details[it.productId] ?: it).copy(syncedAt = syncedAt) }
     }
 }
 
@@ -406,7 +508,7 @@ class MainActivity : ComponentActivity() {
             }
             "Финансы" -> FinanceScreen(products,sales,expenses, onAddSale={p,q,g,f,l,a,b -> db.saveSale(p.name,p.sku,q,g,f,l,a,b,today());refresh()}, onAddExpense={t,c,a,n -> db.saveExpense(t,c,a,today(),n);refresh()}, onDeleteSale={db.deleteSale(it);refresh()}, onDeleteExpense={db.deleteExpense(it);refresh()})
             "Аналитика" -> ProfitabilityScreen(products,sales,jobs)
-            "Ozon API" -> OzonConnectionScreen(context)
+            "Ozon API" -> OzonConnectionScreen(context, db)
         }
     }
     if(showEditor) {
@@ -418,51 +520,85 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@Composable private fun OzonConnectionScreen(context: Context) {
+@Composable private fun OzonConnectionScreen(context: Context, db: ProductDb) {
     val saved = remember { OzonSecureStorage.load(context) }
     var clientId by remember { mutableStateOf(saved.first) }
     var apiKey by remember { mutableStateOf(saved.second) }
-    var status by remember { mutableStateOf(if (saved.first.isNotBlank() && saved.second.isNotBlank()) "Ключ сохранён на этом устройстве. Нажми «Проверить соединение»." else "Введи Client-Id и API-ключ из кабинета Ozon.") }
+    var status by remember { mutableStateOf(if (saved.first.isNotBlank() && saved.second.isNotBlank()) "Ключ сохранён на этом устройстве. Можно проверить соединение или загрузить каталог." else "Введи Client-Id и API-ключ из кабинета Ozon.") }
     var busy by remember { mutableStateOf(false) }
+    var catalog by remember { mutableStateOf(db.allOzonCatalog()) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement=Arrangement.spacedBy(12.dp)) {
         Card(colors=CardDefaults.cardColors(containerColor=Panel)) {
             Column(Modifier.padding(14.dp), verticalArrangement=Arrangement.spacedBy(8.dp)) {
                 Text("Подключение Ozon Seller", color=Color.White, fontSize=19.sp, fontWeight=FontWeight.Bold)
-                Text("Используется Seller API с правами только на чтение. Приложение проверяет доступ через запрос списка товаров.", color=Muted, fontSize=12.sp)
+                Text("Seller API с правами только на чтение. Ключ хранится на телефоне в зашифрованном виде.", color=Muted, fontSize=12.sp)
                 OutlinedTextField(value=clientId,onValueChange={clientId=it},label={Text("Client-Id")},singleLine=true,modifier=Modifier.fillMaxWidth())
                 OutlinedTextField(value=apiKey,onValueChange={apiKey=it},label={Text("API-ключ")},singleLine=true,visualTransformation=PasswordVisualTransformation(),modifier=Modifier.fillMaxWidth())
                 Button(onClick={
                     if (clientId.isBlank() || apiKey.isBlank()) status="Заполни оба поля."
                     else {
                         OzonSecureStorage.save(context,clientId,apiKey)
-                        status="Ключи зашифрованы и сохранены на устройстве. Проверяю соединение…"
-                        busy=true
+                        status="Ключи сохранены. Проверяю соединение…"; busy=true
                         scope.launch {
                             val result = withContext(Dispatchers.IO) {
                                 try { OzonApi.testConnection(clientId.trim(),apiKey.trim()) }
-                                catch (_: Exception) { "Не удалось связаться с Ozon. Проверь интернет-соединение и попробуй ещё раз." }
+                                catch (e: Exception) { "Ошибка подключения: ${e.message ?: "проверь интернет и права API"}" }
                             }
-                            status=result
-                            busy=false
+                            status=result; busy=false
                         }
                     }
                 },enabled=!busy,modifier=Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=Accent,contentColor=Bg)) {
                     Text(if (busy) "Проверка…" else "Сохранить и проверить соединение")
                 }
+                Button(onClick={
+                    if (clientId.isBlank() || apiKey.isBlank()) status="Сначала введи Client-Id и API-ключ."
+                    else {
+                        OzonSecureStorage.save(context,clientId,apiKey)
+                        busy=true; status="Подготовка импорта каталога…"
+                        scope.launch {
+                            try {
+                                val imported = withContext(Dispatchers.IO) {
+                                    OzonApi.fetchCatalog(clientId.trim(),apiKey.trim()) { message -> status = message }
+                                }
+                                withContext(Dispatchers.IO) { db.upsertOzonCatalog(imported) }
+                                catalog = db.allOzonCatalog()
+                                status = "Синхронизация завершена. Получено товаров: ${imported.size}. Сохранено в каталоге: ${catalog.size}."
+                            } catch (e: Exception) {
+                                status = "Импорт не завершён: ${e.message ?: "неизвестная ошибка"}. Уже загруженные ранее данные сохранены."
+                            } finally { busy=false }
+                        }
+                    }
+                },enabled=!busy,modifier=Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=Accent,contentColor=Bg)) {
+                    Text(if (busy) "Загрузка каталога…" else "Загрузить весь каталог Ozon")
+                }
                 OutlinedButton(onClick={
                     OzonSecureStorage.clear(context); clientId=""; apiKey=""; status="Сохранённые данные подключения удалены с этого устройства."
-                },modifier=Modifier.fillMaxWidth()) { Text("Удалить сохранённые ключи") }
+                },enabled=!busy,modifier=Modifier.fillMaxWidth()) { Text("Удалить сохранённые ключи") }
             }
         }
         Card(colors=CardDefaults.cardColors(containerColor=Panel)) {
             Column(Modifier.padding(14.dp), verticalArrangement=Arrangement.spacedBy(6.dp)) {
                 Text("Статус", color=Accent, fontWeight=FontWeight.Bold)
                 Text(status,color=Color.White,fontSize=13.sp)
+                Text("В локальном каталоге: ${catalog.size} товаров", color=Muted, fontSize=12.sp)
             }
         }
-        Text("Безопасность: ключ хранится в зашифрованном виде с использованием Android Keystore и передаётся Ozon по HTTPS. Это локальный вариант для одного телефона; для синхронизации между устройствами и более сильной защиты потребуется сервер-посредник. Не пересылай ключи и не добавляй их в скриншоты.",color=Muted,fontSize=11.sp)
-        Text("Пока доступна только проверка авторизации. Импорт товаров, FBS-отправлений и финансовых операций подключим следующими этапами после успешного теста.",color=Muted,fontSize=11.sp)
+        if (catalog.isNotEmpty()) {
+            Text("Каталог Ozon", color=Color.White, fontWeight=FontWeight.Bold, fontSize=17.sp)
+            catalog.take(100).forEach { item ->
+                Card(colors=CardDefaults.cardColors(containerColor=Panel), modifier=Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(11.dp), verticalArrangement=Arrangement.spacedBy(3.dp)) {
+                        Text(item.name.ifBlank { "Без названия" }, color=Color.White, fontWeight=FontWeight.SemiBold)
+                        Text("Артикул: ${item.offerId} • Ozon ID: ${item.productId}", color=Muted, fontSize=11.sp)
+                        Text("SKU: ${item.sku} • Цена: ${item.price.ifBlank { "не получена" }} • ${if (item.archived) "Архив" else "Активная карточка"}", color=Muted, fontSize=11.sp)
+                        Text("Остатки FBS: ${if (item.hasFbsStocks) "есть" else "нет"} • FBO: ${if (item.hasFboStocks) "есть" else "нет"}", color=Accent, fontSize=11.sp)
+                    }
+                }
+            }
+            if (catalog.size > 100) Text("Показаны первые 100 из ${catalog.size} товаров. Полный список сохранён локально.", color=Muted, fontSize=11.sp)
+        }
+        Text("Импорт читает карточки и основные сведения. Он не меняет товары в кабинете Ozon. Для полной синхронизации остатков, FBS-отправлений и финансов будут отдельные этапы.",color=Muted,fontSize=11.sp)
     }
 }
 
